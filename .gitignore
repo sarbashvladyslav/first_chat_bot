@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Local env secrets
+.env
+
+# Bot data
+data/
+
+# OS
+.DS_Store
+Thumbs.db

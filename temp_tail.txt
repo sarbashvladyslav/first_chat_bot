@@ -1,0 +1,250 @@
+    {0, 1, 2, 3, 4},     # неделя 7: Пн..Пт (5/2)
+]
+CYCLE_WEEKS = len(WEEK_PATTERNS)
+
+WEEKDAY_SHORT_RU = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
+MONTHS_RU = [
+    "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
+    "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь",
+]
+
+
+# -------------------------- Хранилище настроек -----------------------------
+
+def _load_store() -> Dict[str, dict]:
+    if not DATA_FILE.exists():
+        return {}
+    try:
+        with DATA_FILE.open("r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _save_store(store: Dict[str, dict]) -> None:
+    with DATA_FILE.open("w", encoding="utf-8") as f:
+        json.dump(store, f, ensure_ascii=False, indent=2)
+
+
+def get_user_anchor(user_id: int) -> Optional[date]:
+    store = _load_store()
+    rec = store.get(str(user_id))
+    if not rec:
+        return None
+    try:
+        return datetime.strptime(rec["anchor"], "%Y-%m-%d").date()
+    except Exception:
+        return None
+
+
+def set_user_anchor(user_id: int, anchor: date) -> None:
+    store = _load_store()
+    store[str(user_id)] = {"anchor": anchor.isoformat()}
+    _save_store(store)
+
+
+# ----------------------------- Бизнес-логика -------------------------------
+
+def monday_of(d: date) -> date:
+    return d - timedelta(days=d.weekday())
+
+
+def week_index_for_day(day: date, anchor_monday: date) -> int:
+    # Сдвиг в неделях от якоря
+    delta_weeks = (day - anchor_monday).days // 7
+    return delta_weeks % CYCLE_WEEKS
+
+
+def is_working_day(day: date, anchor_monday: date) -> bool:
+    idx = week_index_for_day(day, anchor_monday)
+    return day.weekday() in WEEK_PATTERNS[idx]
+
+
+def pattern_label(days: Set[int]) -> str:
+    # Пример: {0,1,3,4} -> "Пн Вт Чт Пт"
+    return " ".join(WEEKDAY_SHORT_RU[i] for i in range(7) if i in days)
+
+
+def calc_anchor_from_selected_week(today: date, selected_week_index: int) -> date:
+    # «текущий понедельник» имеет индекс selected_week_index, значит якорь — это
+    # текущий понедельник минус selected_week_index недель
+    today_monday = monday_of(today)
+    return today_monday - timedelta(weeks=selected_week_index)
+
+
+# --------------------------- Построение клавиатур --------------------------
+
+def build_weeks_choice_kb() -> InlineKeyboardBuilder:
+    kb = InlineKeyboardBuilder()
+    for i, days in enumerate(WEEK_PATTERNS):
+        kb.button(text=f"Неделя {i}: {pattern_label(days)}", callback_data=f"SETWEEK:{i}")
+    kb.adjust(1)
+    return kb
+
+
+def build_calendar_kb(year: int, month: int, anchor_monday: date, today: date) -> InlineKeyboardBuilder:
+    kb = InlineKeyboardBuilder()
+
+    # Заголовок: Месяц Год
+    kb.button(
+        text=f"{MONTHS_RU[month-1]} {year}",
+        callback_data="NOOP",
+    )
+    kb.adjust(7)
+
+    # Шапка дней недели
+    for wd in WEEKDAY_SHORT_RU:
+        kb.button(text=wd, callback_data="NOOP")
+    kb.adjust(7)
+
+    # Сетка дней месяца
+    for week in calendar.monthcalendar(year, month):
+        for d in week:
+            if d == 0:
+                kb.button(text=" ", callback_data="NOOP")
+            else:
+                day = date(year, month, d)
+                working = is_working_day(day, anchor_monday)
+                mark = "●" if working else "·"
+                pin = "📌" if day == today else ""
+                kb.button(text=f"{d:02}{mark}{pin}", callback_data="NOOP")
+        kb.adjust(7)
+
+    # Навигация по месяцам
+    anchor_str = anchor_monday.isoformat()
+    kb.button(text="◀", callback_data=f"NAV:{year}:{month}:{anchor_str}:prev")
+    kb.button(text="Сегодня", callback_data=f"NAV:{today.year}:{today.month}:{anchor_str}:today")
+    kb.button(text="▶", callback_data=f"NAV:{year}:{month}:{anchor_str}:next")
+    kb.adjust(3)
+    return kb
+
+
+# --------------------------------- Бот -------------------------------------
+
+router = Router()
+
+
+@router.message(Command("start"))
+async def cmd_start(message: Message):
+    text = (
+        "Привет! Я помогу показать календарь смен.\n\n"
+        "Сначала укажи номер текущей недели по 8-недельному циклу (0..7).\n"
+        "Недели отличаются набором рабочих дней."
+    )
+    await message.answer(text, reply_markup=build_weeks_choice_kb().as_markup())
+
+
+@router.message(Command("set_week"))
+async def cmd_set_week(message: Message):
+    await message.answer(
+        "Выбери номер текущей недели (0..7):",
+        reply_markup=build_weeks_choice_kb().as_markup(),
+    )
+
+
+@router.message(Command("calendar"))
+async def cmd_calendar(message: Message):
+    user_id = message.from_user.id
+    anchor = get_user_anchor(user_id)
+    if not anchor:
+        await message.answer(
+            "Сначала настрой неделю: /set_week",
+        )
+        return
+    today = date.today()
+    kb = build_calendar_kb(today.year, today.month, anchor, today)
+    await message.answer(
+        "Календарь: \n● — рабочий день, · — выходной; 📌 — сегодня",
+        reply_markup=kb.as_markup(),
+    )
+
+
+@router.callback_query(F.data.startswith("SETWEEK:"))
+async def cb_set_week(query: CallbackQuery):
+    user_id = query.from_user.id
+    try:
+        selected = int(query.data.split(":", 1)[1])
+    except Exception:
+        await query.answer("Некорректный выбор", show_alert=True)
+        return
+
+    anchor = calc_anchor_from_selected_week(date.today(), selected)
+    set_user_anchor(user_id, anchor)
+
+    today = date.today()
+    kb = build_calendar_kb(today.year, today.month, anchor, today)
+    await query.message.edit_text(
+        f"Сохранено. Якорная неделя №0 начинается {anchor.strftime('%d.%m.%Y')}.\n"
+        "Календарь: \n● — рабочий день, · — выходной; 📌 — сегодня",
+        reply_markup=kb.as_markup(),
+    )
+    await query.answer("Неделя сохранена")
+
+
+@router.callback_query(F.data.startswith("NAV:"))
+async def cb_nav(query: CallbackQuery):
+    # Формат: NAV:<year>:<month>:<anchor_iso>:<action>
+    try:
+        _, y, m, anchor_iso, action = query.data.split(":", 4)
+        year = int(y)
+        month = int(m)
+        anchor = datetime.strptime(anchor_iso, "%Y-%m-%d").date()
+    except Exception:
+        await query.answer("Ошибка навигации", show_alert=True)
+        return
+
+    today = date.today()
+
+    if action == "prev":
+        if month == 1:
+            year -= 1
+            month = 12
+        else:
+            month -= 1
+    elif action == "next":
+        if month == 12:
+            year += 1
+            month = 1
+        else:
+            month += 1
+    elif action == "today":
+        year, month = today.year, today.month
+
+    kb = build_calendar_kb(year, month, anchor, today)
+    try:
+        await query.message.edit_reply_markup(reply_markup=kb.as_markup())
+    except Exception:
+        # Если текст менялся ранее — обновим целиком
+        await query.message.edit_text(
+            "Календарь: \n● — рабочий день, · — выходной; 📌 — сегодня",
+            reply_markup=kb.as_markup(),
+        )
+    await query.answer()
+
+
+@router.callback_query(F.data == "NOOP")
+async def cb_noop(query: CallbackQuery):
+    await query.answer()
+
+
+async def run_bot() -> None:
+    token = os.getenv("8214949141:AAG_-WDBE372vrZu0KT-T4kzhTUWsTAUASQ")
+    if not token:
+        raise SystemExit(
+            "Не найден BOT_TOKEN. Установите переменную окружения, например:\n"
+            "  setx BOT_TOKEN <ваш_токен>   (Windows)\n"
+            "  export BOT_TOKEN=<ваш_токен> (Linux/macOS)\n"
+        )
+
+    bot = Bot(token=token, parse_mode="HTML")
+    dp = Dispatcher()
+    dp.include_router(router)
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(run_bot())
+    except (KeyboardInterrupt, SystemExit):
+        pass
+

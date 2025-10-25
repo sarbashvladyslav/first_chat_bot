@@ -1,0 +1,4 @@
+aiogram>=3.4,<4
+Pillow>=10,<11
+python-dotenv>=1.0,<2
+holidays>=0.39
